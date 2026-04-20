@@ -1,0 +1,66 @@
+steps:
+
+  - name: node:20-slim
+    id: test-api
+    dir: cloud-run-api        # run npm commands inside the subdirectory
+    entrypoint: npm
+    args: [ci, --prefer-offline]
+
+  - name: node:20-slim
+    id: run-tests-api
+    dir: cloud-run-api
+    entrypoint: npm
+    args: [test, --if-present]
+    waitFor: [test-api]
+
+  - name: gcr.io/cloud-builders/docker
+    id: build
+    args:
+      - build
+      - --platform=linux/amd64
+      - --tag=${_IMAGE}:${SHORT_SHA}
+      - --tag=${_IMAGE}:latest
+      - --cache-from=${_IMAGE}:latest
+      - ./cloud-run-api          # Docker build context is the subdirectory
+    waitFor: [run-tests-api]
+
+  - name: gcr.io/cloud-builders/docker
+    id: push-sha
+    args: [push, "${_IMAGE}:${SHORT_SHA}"]
+    waitFor: [build]
+
+  - name: gcr.io/cloud-builders/docker
+    id: push-latest
+    args: [push, "${_IMAGE}:latest"]
+    waitFor: [build]
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-cloudrun
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_IMAGE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+    waitFor: [push-sha]
+
+  # Deploy the Cloud Function from its subdirectory
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-function
+    entrypoint: gcloud
+    args:
+      - functions
+      - deploy
+      - handleUserEvent
+      - --gen2
+      - --runtime=nodejs20
+      - --region=${_REGION}
+      - --source=./cloud-function    # source is the subdirectory
+      - --entry-point=handleUserEvent
+      - --trigger-topic=user-events
+      - --memory=256MB
+      - --timeout=60s
+    waitFor: [run-tests-api]       # function deploy is independent of Docker build
